@@ -1,293 +1,243 @@
 import Matter, { type Body as PhysicsBody, type Engine as PhysicsEngine } from 'matter-js';
-import { pumpRocket, type GameId, type Player } from './rules';
-
+import { type GameId, type Player } from './rules';
+import { ArcadeArt, type Palette } from './art';
+import { ArcadeBot, type BotObservation } from './ai';
+import { type Equipment } from './shop';
+export { readPalette, type Palette } from './art';
 const { Bodies, Body, Composite, Engine } = Matter;
-
-export type Palette = Record<'ink' | 'paper' | 'sky' | 'ground' | 'blue' | 'blueLight' | 'red' | 'redLight' | 'yellow' | 'muted' | 'line' | 'white', string>;
-type Orb = { x: number; y: number; vx: number; vy: number; owner: Player; life: number };
-type Meteor = { x: number; y: number; speed: number; lane: Player };
-type Spark = { x: number; y: number; vx: number; vy: number; life: number; color: string };
 const W = 1000, H = 460;
+const random = (a: number, b: number) => a + Math.random() * (b - a);
+type Orb = { x: number; y: number; vx: number; vy: number; owner: Player; life: number; bounce: number };
+type Spark = { x: number; y: number; vx: number; vy: number; life: number; color: string };
+type Trap = { distance: number; floor: boolean };
+type Target = { x: number; y: number; speed: number; mine: boolean };
+export type BattleOptions = { bot?: boolean; score?: number; point?: number; equipment?: [Equipment, Equipment] };
 export class BattleEngine {
   time = 0;
   done = false;
   held: [boolean, boolean] = [false, false];
+  readonly layout = { x: [random(150, 300), random(700, 850)] as [number, number], y: [random(235, 305), random(235, 305)] as [number, number], wind: random(-45, 45), pad: random(45, 80), traps: Array.from({ length: 14 }, (_, i) => ({ distance: 280 + i * random(190, 225), floor: Math.random() > 0.5 })) };
   private cooldown: [number, number] = [0, 0];
+  private charge: [number, number] = [0, 0];
+  private fatigue: [number, number] = [0, 0];
+  private health: [number, number] = [100, 100];
+  private recoil: [number, number] = [0, 0];
   private shots: Orb[] = [];
   private sparks: Spark[] = [];
-  private meteors: Meteor[] = [];
   private alive: [boolean, boolean] = [true, true];
   private flip: [boolean, boolean] = [false, false];
-  private y: [number, number] = [345, 345];
-  private progress: [number, number] = [0, 0];
-  private side: [number, number] = [0, 0];
-  private jump: [number, number] = [0, 0];
-  private heat: [number, number] = [0, 0];
-  private locked: [boolean, boolean] = [false, false];
-  private rope = 0;
+  private y: [number, number] = [random(70, 120), random(70, 120)];
+  private velocity: [number, number] = [0, 0];
+  private progress: [number, number] = [random(0, 10), random(0, 10)];
+  private targets: Target[] = Array.from({ length: 7 }, (_, i) => ({ x: random(180, 820), y: 170 + i % 3 * 88, speed: random(35, 75) * (i % 2 ? 1 : -1), mine: i > 3 }));
   private shake = 0;
-  private nextMeteor = 0.7;
+  private hitStop = 0;
+  private finishDelay = -1;
+  private result: Player | 'draw' = 'draw';
   private physics: PhysicsEngine | null = null;
   private wrestlers: PhysicsBody[] = [];
-  constructor(public game: GameId, private palette: Palette, private onWin: (winner: Player | 'draw') => void, private sound: (kind: 'tap' | 'hit') => void) {
+  private radius = random(190, 215);
+  private meteor = { x: random(340, 660), y: -90, next: random(2, 4), warning: 0 };
+  private holes: { x: number; y: number }[] = [];
+  private bomb = { x: 500, y: 255, vx: random(160, 230) * (Math.random() > 0.5 ? 1 : -1), owner: (Math.random() > 0.5 ? 0 : 1) as Player, fuse: random(6, 10) };
+  private art: ArcadeArt;
+  private bot: ArcadeBot | null;
+  private equipment: [Equipment, Equipment];
+  constructor(public game: GameId, palette: Palette, private onWin: (winner: Player | 'draw') => void, private sound: (kind: 'tap' | 'hit') => void, private options: BattleOptions = {}) {
+    this.art = new ArcadeArt(palette); this.bot = options.bot ? new ArcadeBot(options.score ?? 0) : null;
+    this.equipment = options.equipment ?? [{ skin: 'cyber', trail: 'standard' }, { skin: 'cyber', trail: 'standard' }];
+    this.layout.traps.sort((a, b) => a.distance - b.distance);
     if (game === 'sumo') {
       this.physics = Engine.create({ gravity: { x: 0, y: 0 } });
-      this.wrestlers = [Bodies.circle(400, 260, 42, { frictionAir: 0.035, restitution: 0.8 }), Bodies.circle(600, 260, 42, { frictionAir: 0.035, restitution: 0.8 })];
+      this.wrestlers = [Bodies.circle(random(390, 430), random(215, 270), 36, { frictionAir: 0.025, restitution: 0.8 }), Bodies.circle(random(570, 610), random(215, 270), 36, { frictionAir: 0.025, restitution: 0.8 })];
       Composite.add(this.physics.world, this.wrestlers);
     }
   }
+  private color(p: Player) { return this.art.trail(this.equipment[p], p, this.time); }
+  private aim(player: Player, future = 0) {
+    const t = this.time + future;
+    if (this.game === 'tank') return player === 0 ? -0.2 - (Math.sin(t * 1.25) + 1) * 0.55 : Math.PI + 0.2 + (Math.sin(t * 1.3 + 1) + 1) * 0.55;
+    if (this.game === 'harpoon') return Math.PI / 2 + Math.sin(t * 1.65 + player) * 1.15;
+    return (player === 0 ? 0 : Math.PI) + Math.sin(t * (1.35 + (this.options.point ?? 0) * 0.035) + player * 0.7) * 0.68;
+  }
+  private characterY(p: Player) { return this.layout.y[p]; }
   input(player: Player, down: boolean) {
-    this.held[player] = down;
-    if (!down || this.done) return;
-    if (this.game === 'laser' && this.cooldown[player] <= 0) {
-      const angle = this.aim(player); const x = player === 0 ? 220 : 780;
-      this.shots.push({ x: x + Math.cos(angle) * 75, y: 265 + Math.sin(angle) * 75, vx: Math.cos(angle) * 780, vy: Math.sin(angle) * 780, owner: player, life: 1.8 });
-      this.cooldown[player] = 0.42; this.sound('tap');
-    } else if (this.game === 'gravity') { this.flip[player] = !this.flip[player]; this.sound('tap'); }
-    else if (this.game === 'meteor' && this.cooldown[player] <= 0) { this.side[player] = 1 - this.side[player]; this.jump[player] = 0.48; this.cooldown[player] = 0.3; this.sound('tap'); }
-    else if (this.game === 'tug') { this.rope += player === 0 ? -15 : 15; this.emit(500 + this.rope, 290, this.color(player), 3); this.sound('tap'); }
-    else if (this.game === 'rocket') {
-      const result = pumpRocket(this.heat[player], this.progress[player], this.locked[player]);
-      this.heat[player] = result.heat; this.progress[player] = result.altitude; this.locked[player] = result.locked;
-      this.emit(player === 0 ? 280 : 720, 350 - this.progress[player] * 260, this.palette.yellow, 9); this.sound(result.locked ? 'hit' : 'tap');
+    if (this.done) return;
+    const wasHeld = this.held[player]; this.held[player] = down;
+    if (this.game === 'boxing' && !down && wasHeld && this.cooldown[player] <= 0) {
+      if (this.fatigue[player] > 0.85) { this.cooldown[player] = 0.75; this.charge[player] = 0; return; }
+      const opponent = player === 0 ? 1 : 0, upper = this.charge[player] > 0.35;
+      const guard = this.held[opponent] && !upper;
+      this.health[opponent] -= guard ? 4 : upper ? 34 : 13;
+      this.fatigue[player] = Math.min(1, this.fatigue[player] + (upper ? 0.38 : 0.24)); this.cooldown[player] = upper ? 0.68 : 0.23;
+      this.recoil[opponent] = upper ? 4 : 2; this.hitStop = 0.06; this.shake = upper ? 12 : 5;
+      this.emit(500, 255, this.color(player), upper ? 22 : 8); this.sound('hit'); this.charge[player] = 0;
+      return;
+    }
+    if (!down || wasHeld) return;
+    if (['laser', 'tank', 'harpoon'].includes(this.game) && this.cooldown[player] <= 0) {
+      const angle = this.aim(player), x = this.layout.x[player], y = this.game === 'harpoon' ? 95 : this.characterY(player) - 5;
+      const speed = this.game === 'tank' ? 590 : this.game === 'harpoon' ? 480 : 830;
+      this.shots.push({ x: x + Math.cos(angle) * 82, y: y + Math.sin(angle) * 82, vx: Math.cos(angle) * speed, vy: Math.sin(angle) * speed, owner: player, life: this.game === 'laser' ? 2 : 4, bounce: 0 });
+      this.cooldown[player] = this.game === 'tank' ? 0.85 : 0.45; this.recoil[player] = 1.5; this.sound('tap');
+    } else if (this.game === 'gravity' && this.cooldown[player] <= 0) { this.flip[player] = !this.flip[player]; this.cooldown[player] = 0.16; this.sound('tap'); }
+    else if (this.game === 'bomb' && this.cooldown[player] <= 0 && Math.abs(this.bomb.x - this.layout.x[player]) < 160) {
+      this.bomb.vx = (player === 0 ? 1 : -1) * Math.min(610, Math.abs(this.bomb.vx) + 80); this.bomb.owner = player === 0 ? 1 : 0;
+      this.cooldown[player] = 0.35; this.emit(this.bomb.x, this.bomb.y, this.color(player), 12); this.sound('tap');
     }
   }
-  private color(player: Player) { return player === 0 ? this.palette.blue : this.palette.red; }
-  private aim(player: Player) { return (player === 0 ? 0 : Math.PI) + Math.sin(this.time * 2.1 + player * 0.7) * 0.8; }
-  private emit(x: number, y: number, color: string, count: number) {
-    for (let i = 0; i < count; i++) this.sparks.push({ x, y, vx: (Math.random() - 0.5) * 260, vy: -Math.random() * 200, life: 0.7, color });
-  }
+  private emit(x: number, y: number, color: string, count: number) { for (let i = 0; i < count; i++) this.sparks.push({ x, y, vx: random(-220, 220), vy: random(-230, 40), life: random(0.3, 0.9), color }); }
   private finish(winner: Player | 'draw') {
     if (this.done) return;
-    this.done = true; this.shake = 14; this.sound('hit');
-    if (winner !== 'draw') this.emit(winner === 0 ? 250 : 750, 200, this.color(winner), 55);
-    this.onWin(winner);
+    this.done = true; this.result = winner; this.finishDelay = (this.options.point ?? 0) >= 4 ? 1 : 0.55; this.shake = 16; this.sound('hit');
+    if (winner !== 'draw') { this.emit(this.layout.x[winner], 220, this.color(winner), 65); this.recoil[winner === 0 ? 1 : 0] = 9; }
   }
-  private survival() {
-    if (!this.alive[0] && !this.alive[1]) this.finish('draw');
-    else if (!this.alive[0]) this.finish(1);
-    else if (!this.alive[1]) this.finish(0);
+  private survival() { if (!this.alive[0] && !this.alive[1]) this.finish('draw'); else if (!this.alive[0]) this.finish(1); else if (!this.alive[1]) this.finish(0); }
+  private shieldY() { return 220 + Math.sin(this.time * 1.6) * 115; }
+  private rocketX(p: Player) { return (p === 0 ? 250 : 750) + Math.sin(this.time * 0.9 + p * 2) * 95; }
+  private padX(p: Player) { return (p === 0 ? 250 : 750) + Math.sin(this.time * 0.65 + p * 2) * 75; }
+  private nextTrap(p: Player): Trap { return this.layout.traps.find(t => t.distance > this.progress[p] - 30) ?? { distance: 4000, floor: false }; }
+  private botState(): BotObservation {
+    const p = 1, rival = this.wrestlers[0], body = this.wrestlers[1], trap = this.nextTrap(p), x = this.layout.x[p], y = this.characterY(p) - 5;
+    let aimError = 0;
+    if (this.game === 'laser') aimError = this.aim(p, 0.2) - Math.atan2(this.characterY(0) - y, this.layout.x[0] - x);
+    if (this.game === 'tank') {
+      const a = this.aim(p, 0.2), flight = (this.layout.x[0] - x) / (Math.cos(a) * 590);
+      aimError = (y + Math.sin(a) * 590 * flight + 150 * flight * flight - this.characterY(0)) / 250;
+    }
+    if (this.game === 'harpoon') {
+      const target = this.targets.find(t => !t.mine && t.x > 250 && t.x < 900) ?? this.targets[0];
+      if (target) aimError = this.aim(p, 0.2) - Math.atan2(target.y - 95, target.x + target.speed * ((target.y - 95) / 400) - x);
+    }
+    aimError = Math.atan2(Math.sin(aimError), Math.cos(aimError));
+    return { game: this.game, aimError, cooldown: this.cooldown[p], danger: trap.distance - this.progress[p], flip: this.flip[p], desiredFlip: trap.floor, height: this.y[p], velocity: this.velocity[p], health: this.health[p], fatigue: this.fatigue[p], charge: this.charge[p], bombDistance: Math.abs(this.bomb.x - x), ringRisk: body ? Math.hypot(body.position.x + body.velocity.x * 8 - 500, body.position.y + body.velocity.y * 8 - 245) / this.radius : 0, distance: body && rival ? Math.hypot(body.position.x - rival.position.x, body.position.y - rival.position.y) : 100 };
   }
   update(dt: number) {
-    this.sparks = this.sparks.filter(s => { s.life -= dt; s.x += s.vx * dt; s.y += s.vy * dt; s.vy += 360 * dt; return s.life > 0; });
-    this.shake = Math.max(0, this.shake - dt * 30);
-    if (this.done) return;
+    this.shake = Math.max(0, this.shake - dt * 35);
+    this.sparks = this.sparks.filter(s => { s.life -= dt; s.x += s.vx * dt; s.y += s.vy * dt; s.vy += 350 * dt; return s.life > 0; });
+    for (const p of [0, 1] as const) this.recoil[p] = Math.max(0, this.recoil[p] - dt * 4);
+    if (this.done) { if (this.finishDelay > 0) { this.finishDelay -= dt; if (this.finishDelay <= 0) this.onWin(this.result); } return; }
+    if (this.hitStop > 0) { this.hitStop -= dt; return; }
     this.time += dt;
-    for (const p of [0, 1] as const) { this.cooldown[p] -= dt; this.jump[p] = Math.max(0, this.jump[p] - dt); }
-    switch (this.game) {
-      case 'laser':
-        this.shots = this.shots.filter(s => {
-          s.x += s.vx * dt; s.y += s.vy * dt; s.life -= dt;
-          const target = s.owner === 0 ? 780 : 220;
-          if (Math.hypot(s.x - target, s.y - 272) < 49) { this.emit(target, 270, this.color(s.owner === 0 ? 1 : 0), 30); this.finish(s.owner); return false; }
-          return s.life > 0 && s.x > 0 && s.x < W && s.y > 0 && s.y < 390;
-        });
-        break;
-      case 'gravity':
-        for (const p of [0, 1] as const) {
-          this.progress[p] += dt * 160;
-          const target = this.flip[p] ? 130 : 337;
-          this.y[p] += Math.sign(target - this.y[p]) * Math.min(Math.abs(target - this.y[p]), dt * 660);
-          for (let i = 0; i < 12; i++) {
-            const obstacle = 370 + i * 230;
-            if (Math.abs(this.progress[p] - obstacle) < 32 && (i % 2 === 0 ? this.y[p] > 305 : this.y[p] < 165)) this.alive[p] = false;
-          }
+    for (const p of [0, 1] as const) this.cooldown[p] -= dt;
+    this.bot?.update(dt, this.botState(), down => this.input(1, down));
+    if (this.game === 'laser' || this.game === 'tank' || this.game === 'harpoon') {
+      if (this.game === 'harpoon') for (const target of this.targets) { target.x += target.speed * dt; if (target.x < 80 || target.x > 920) target.speed *= -1; }
+      this.shots = this.shots.filter(s => {
+        const oldX = s.x;
+        if (this.game === 'tank') { s.vy += 300 * dt; s.vx += this.layout.wind * dt; }
+        if (this.game === 'harpoon') s.vx += this.layout.wind * dt * 0.6;
+        s.x += s.vx * dt; s.y += s.vy * dt; s.life -= dt;
+        if (this.game === 'laser') {
+          if ((oldX - 500) * (s.x - 500) <= 0 && Math.abs(s.y - this.shieldY()) < 47) { this.emit(s.x, s.y, this.art.p.plasma, 9); return false; }
+          if ((s.y < 25 || s.y > 370 || s.x < 10 || s.x > 990) && s.bounce === 0) { if (s.y < 25 || s.y > 370) s.vy *= -1; else s.vx *= -1; s.bounce++; s.y = Math.max(25, Math.min(370, s.y)); s.x = Math.max(10, Math.min(990, s.x)); }
         }
-        this.survival();
-        if (!this.done && this.progress[0] >= 3100) this.finish(this.progress[0] === this.progress[1] ? 'draw' : this.progress[0] > this.progress[1] ? 0 : 1);
-        break;
-      case 'sumo': {
-        const a = this.wrestlers[0], b = this.wrestlers[1];
-        if (this.physics && a && b) {
-          for (const p of [0, 1] as const) {
-            const body = p === 0 ? a : b, rival = p === 0 ? b : a;
-            if (this.held[p] && this.cooldown[p] <= 0) {
-              const angle = Math.atan2(rival.position.y - body.position.y, rival.position.x - body.position.x);
-              Body.applyForce(body, body.position, { x: Math.cos(angle) * 0.16, y: Math.sin(angle) * 0.16 + Math.sin(this.time * 1.5 + p) * 0.055 });
-              this.cooldown[p] = 0.28; this.emit(body.position.x, body.position.y, this.color(p), 4);
-            }
-          }
-          Engine.update(this.physics, dt * 1000);
-          const radius = Math.max(45, 210 - this.time * 6);
-          for (const p of [0, 1] as const) { const body = p === 0 ? a : b; if (Math.hypot(body.position.x - 500, body.position.y - 245) > radius + 12) this.alive[p] = false; }
-          this.survival();
+        if (this.game === 'tank' && s.y >= 360 - Math.sin(s.x / 150) * 15 && s.vy > 0 && s.bounce === 0) { s.y = 353 - Math.sin(s.x / 150) * 15; s.vy *= -0.72; s.vx *= 0.88; s.bounce++; this.emit(s.x, s.y, this.art.p.yellow, 5); }
+        if (this.game === 'harpoon') {
+          for (const target of this.targets) if (Math.hypot(s.x - target.x, s.y - target.y) < (target.mine ? 24 : 32)) { this.emit(target.x, target.y, target.mine ? this.art.p.red : this.art.p.yellow, 24); this.finish(target.mine ? s.owner === 0 ? 1 : 0 : s.owner); return false; }
+        } else {
+          const opponent = s.owner === 0 ? 1 : 0;
+          if (Math.hypot(s.x - this.layout.x[opponent], s.y - this.characterY(opponent)) < (this.game === 'tank' ? 42 : 35)) { this.finish(s.owner); return false; }
         }
-        break;
+        return s.life > 0 && s.x > -25 && s.x < W + 25 && s.y > -160 && s.y < H;
+      });
+    } else if (this.game === 'gravity') {
+      for (const p of [0, 1] as const) {
+        this.progress[p] += dt * (170 + (this.options.point ?? 0) * 16);
+        const target = this.flip[p] ? 75 : 175;
+        this.y[p] = this.y[p] < 130 && this.time < 0.1 ? 175 : this.y[p];
+        this.y[p] += Math.sign(target - this.y[p]) * Math.min(Math.abs(target - this.y[p]), dt * 520);
+        for (const trap of this.layout.traps) if (Math.abs(this.progress[p] - trap.distance) < 27 && (trap.floor ? this.y[p] > 150 : this.y[p] < 100)) { this.alive[p] = false; this.emit(180, p * 215 + this.y[p], this.color(p), 18); }
       }
-      case 'meteor':
-        if (this.time >= this.nextMeteor) {
-          this.nextMeteor = this.time + Math.max(0.28, 0.9 - this.time * 0.025);
-          const choice = Math.random() > 0.5 ? 0 : 1;
-          for (const p of [0, 1] as const) this.meteors.push({ x: (p === 0 ? 250 : 750) + (choice === 0 ? -70 : 70), y: -45, speed: 170 + this.time * 13, lane: p });
+      this.survival();
+      if (!this.done && Math.max(...this.progress) >= 3200) this.finish(this.progress[0] > this.progress[1] ? 0 : 1);
+    } else if (this.game === 'rocket') {
+      for (const p of [0, 1] as const) {
+        this.velocity[p] += (this.held[p] ? -155 : 100) * dt;
+        this.velocity[p] = Math.max(-130, Math.min(175, this.velocity[p])); this.y[p] += this.velocity[p] * dt;
+        if (this.y[p] < 35) { this.y[p] = 35; this.velocity[p] = Math.max(0, this.velocity[p]); }
+        if (this.y[p] >= 330) {
+          if (Math.abs(this.rocketX(p) - this.padX(p)) < Math.max(20, this.layout.pad - this.time * 0.8) / 2 && this.velocity[p] < 75) this.finish(p);
+          else { this.alive[p] = false; this.emit(this.rocketX(p), 330, this.art.p.fire, 40); }
         }
-        this.meteors = this.meteors.filter(m => {
-          m.y += m.speed * dt;
-          const x = (m.lane === 0 ? 250 : 750) + (this.side[m.lane] === 0 ? -70 : 70);
-          const y = 326 - Math.sin(this.jump[m.lane] / 0.48 * Math.PI) * 65;
-          if (Math.hypot(x - m.x, y - m.y) < 42) { this.alive[m.lane] = false; this.emit(x, y, this.color(m.lane), 20); return false; }
-          return m.y < 410;
-        }); this.survival(); break;
-      case 'tug':
-        if (Math.abs(this.rope) >= 170) this.finish(this.rope < 0 ? 0 : 1);
-        if (this.time > 20) this.finish(Math.abs(this.rope) < 5 ? 'draw' : this.rope < 0 ? 0 : 1);
-        break;
-      case 'rocket':
+        for (let i = 0; i < 2; i++) { const ax = (p === 0 ? 250 : 750) + Math.sin(this.time * 0.5 + i * 3 + p) * 150, ay = 170 + i * 70; if (Math.hypot(this.rocketX(p) - ax, this.y[p] - ay) < 31) { this.alive[p] = false; this.emit(ax, ay, this.art.p.fire, 20); } }
+      }
+      this.survival();
+    } else if (this.game === 'boxing') {
+      for (const p of [0, 1] as const) { this.fatigue[p] = Math.max(0, this.fatigue[p] - dt * 0.18); if (this.held[p]) this.charge[p] += dt; if (this.health[p] <= 0) this.alive[p] = false; }
+      this.survival();
+    } else if (this.game === 'bomb') {
+      this.bomb.fuse -= dt; this.bomb.x += this.bomb.vx * dt;
+      this.bomb.y = 250 + Math.sin(this.time * 2.6) * (35 + Math.sin(this.time * 0.8) * 25);
+      if (this.bomb.x <= this.layout.x[0]) { this.bomb.x = this.layout.x[0]; this.bomb.vx = 0; this.bomb.owner = 0; }
+      if (this.bomb.x >= this.layout.x[1]) { this.bomb.x = this.layout.x[1]; this.bomb.vx = 0; this.bomb.owner = 1; }
+      if (this.bomb.fuse <= 0) this.finish(this.bomb.owner === 0 ? 1 : 0);
+    } else if (this.game === 'sumo') {
+      const a = this.wrestlers[0], b = this.wrestlers[1];
+      if (this.physics && a && b) {
         for (const p of [0, 1] as const) {
-          this.heat[p] = Math.max(0, this.heat[p] - dt * (this.locked[p] ? 0.28 : 0.43));
-          if (this.locked[p] && this.heat[p] <= 0.15) this.locked[p] = false;
-          if (this.progress[p] >= 1) this.finish(p);
-        } break;
+          const body = p === 0 ? a : b, rival = p === 0 ? b : a;
+          Body.applyForce(body, body.position, { x: Math.sin(this.time * 0.8) * 0.0009, y: Math.cos(this.time) * 0.0007 });
+          if (this.held[p] && this.cooldown[p] <= 0) { const angle = Math.atan2(rival.position.y - body.position.y, rival.position.x - body.position.x); Body.applyForce(body, body.position, { x: Math.cos(angle) * 0.09, y: Math.sin(angle) * 0.09 }); this.cooldown[p] = 0.28; this.emit(body.position.x, body.position.y, this.color(p), 3); }
+        }
+        Engine.update(this.physics, Math.min(dt * 1000, 16.667)); this.radius -= dt * 3;
+        if (this.time > this.meteor.next) { this.meteor.warning += dt; if (this.meteor.warning > 0.9) { this.meteor.y += dt * 650; if (this.meteor.y > 230) { const hole = { x: this.meteor.x, y: random(175, 310) }; this.holes.push(hole); this.emit(hole.x, hole.y, this.art.p.ice, 35); this.shake = 10; this.radius -= 12; this.meteor = { x: random(335, 665), y: -90, next: this.time + random(2, 4), warning: 0 }; } } }
+        for (const p of [0, 1] as const) { const body = p === 0 ? a : b; if (Math.hypot(body.position.x - 500, body.position.y - 245) > this.radius + 7 || this.holes.some(h => Math.hypot(body.position.x - h.x, body.position.y - h.y) < 24)) this.alive[p] = false; }
+        this.survival();
+      }
     }
-    if (!this.done && this.time >= 30) this.finish('draw');
-  }
-  private rect(c: CanvasRenderingContext2D, x: number, y: number, w: number, h: number, fill: string, radius = 0, stroke = false) {
-    c.fillStyle = fill; c.beginPath(); c.roundRect(x, y, w, h, radius); c.fill();
-    if (stroke) { c.strokeStyle = this.palette.ink; c.lineWidth = 3; c.stroke(); }
-  }
-  private circle(c: CanvasRenderingContext2D, x: number, y: number, r: number, fill: string, stroke = false) {
-    c.beginPath(); c.arc(x, y, r, 0, Math.PI * 2); c.fillStyle = fill; c.fill();
-    if (stroke) { c.strokeStyle = this.palette.ink; c.lineWidth = 3; c.stroke(); }
-  }
-  private line(c: CanvasRenderingContext2D, x: number, y: number, xx: number, yy: number, color: string, width: number) {
-    c.beginPath(); c.moveTo(x, y); c.lineTo(xx, yy); c.strokeStyle = color; c.lineWidth = width; c.lineCap = 'round'; c.stroke();
-  }
-  private text(c: CanvasRenderingContext2D, text: string, x: number, y: number, size: number, color: string) {
-    c.font = `900 ${size}px 'Barlow Condensed', sans-serif`; c.textAlign = 'center'; c.fillStyle = color; c.fillText(text, x, y);
-  }
-  private robot(c: CanvasRenderingContext2D, x: number, y: number, player: Player, scale = 1, angle?: number) {
-    const p = this.palette, color = this.color(player);
-    c.save(); c.translate(x, y); c.scale(scale, scale);
-    this.rect(c, -32, 22, 22, 40, p.ink, 7); this.rect(c, 10, 22, 22, 40, p.ink, 7);
-    this.rect(c, -41, 55, 33, 12, color, 4, true); this.rect(c, 8, 55, 33, 12, color, 4, true);
-    this.rect(c, -39, -12, 78, 51, color, 12, true);
-    this.rect(c, -47, -67, 94, 69, color, 15, true);
-    this.line(c, 0, -67, 0, -82, p.ink, 5); this.circle(c, 0, -86, 7, p.yellow, true);
-    this.rect(c, -33, -52, 66, 31, p.ink, 8);
-    this.rect(c, player === 0 ? 8 : -25, -44, 17, 14, p.white, 3);
-    this.rect(c, player === 0 ? -18 : 8, -44, 10, 14, p.white, 3);
-    this.rect(c, -13, 6, 26, 17, p.white, 3); this.circle(c, 0, 14, 5, color);
-    if (angle !== undefined) {
-      const armX = Math.cos(angle) * 53, armY = Math.sin(angle) * 53;
-      this.line(c, 0, -7, armX, armY - 7, p.ink, 24); this.line(c, 0, -7, armX, armY - 7, color, 17);
-      c.save(); c.translate(armX, armY - 7); c.rotate(angle); this.rect(c, 0, -10, 39, 20, p.ink, 4); this.rect(c, 24, -7, 18, 14, p.yellow, 2, true); c.restore();
-    } else { this.circle(c, -45, 10, 13, color, true); this.circle(c, 45, 10, 13, color, true); }
-    c.restore();
-  }
-  private cloud(c: CanvasRenderingContext2D, x: number, y: number, scale = 1) {
-    c.save(); c.translate(x, y); c.scale(scale, scale);
-    this.circle(c, 0, 0, 24, this.palette.white); this.circle(c, 25, -13, 31, this.palette.white); this.circle(c, 54, 0, 24, this.palette.white); this.rect(c, 0, 0, 55, 23, this.palette.white, 4); c.restore();
-  }
-  private landscape(c: CanvasRenderingContext2D) {
-    const p = this.palette;
-    this.rect(c, 0, 0, W, H, p.sky);
-    this.circle(c, 500, 165, 110, p.yellow);
-    this.cloud(c, 80, 80, 0.8); this.cloud(c, 795, 96, 1.1); this.cloud(c, 620, 50, 0.6);
-    for (const [x, y, w, h] of [[25, 255, 100, 125], [140, 290, 105, 90], [755, 285, 110, 95], [880, 235, 95, 145]]) {
-      if (x === undefined || y === undefined || w === undefined || h === undefined) continue;
-      this.rect(c, x, y, w, h, p.ground, 8);
-      for (let a = 0; a < 3; a++) this.rect(c, x + 15 + a * 23, y + 18, 10, 16, p.sky, 2);
+    if (!this.done && this.time >= 35) {
+      if (this.game === 'boxing') this.finish(this.health[0] === this.health[1] ? 'draw' : this.health[0] > this.health[1] ? 0 : 1);
+      else this.finish('draw');
     }
-    this.rect(c, 0, 375, W, 85, p.ground);
-    this.line(c, 0, 375, W, 375, p.ink, 3);
-    for (let x = 20; x < W; x += 80) this.line(c, x, 397, x + 30, 397, p.line, 2);
-    for (let x = 60; x < W; x += 100) this.line(c, x, 435, x + 15, 435, p.line, 2);
   }
   draw(c: CanvasRenderingContext2D, preview = false, hero = false) {
-    const p = this.palette;
-    c.save();
-    c.fillStyle = p.sky; c.fillRect(0, 0, c.canvas.width, c.canvas.height);
-    const scale = Math.min(c.canvas.width / W, c.canvas.height / H);
-    c.translate((c.canvas.width - W * scale) / 2, (c.canvas.height - H * scale) / 2);
-    c.scale(scale, scale);
-    if (this.shake > 0) c.translate((Math.random() - 0.5) * this.shake, (Math.random() - 0.5) * this.shake);
-    this.landscape(c);
-    switch (this.game) {
-      case 'laser': {
-        if (hero) {
-          this.circle(c, 500, 184, 57, p.paper, true); this.text(c, 'VS', 500, 205, 61, p.ink);
-          this.rect(c, 137, 346, 160, 29, p.blue, 5, true); this.rect(c, 703, 346, 160, 29, p.red, 5, true);
-          this.robot(c, 218, 268 + Math.sin(this.time * 2) * 3, 0, 1.2, -0.19);
-          this.robot(c, 782, 268 + Math.sin(this.time * 2 + 1) * 3, 1, 1.2, Math.PI + 0.19);
-          this.line(c, 325, 235, 395, 219, p.blue, 7); this.line(c, 674, 235, 604, 219, p.red, 7);
-          this.text(c, '✦', 392, 202, 38, p.yellow); this.text(c, '✦', 612, 202, 38, p.yellow);
-        } else {
-          this.robot(c, 220, 272, 0, 1, preview ? -0.2 : this.aim(0));
-          this.robot(c, 780, 272, 1, 1, preview ? Math.PI + 0.2 : this.aim(1));
-          for (const s of this.shots) this.line(c, s.x, s.y, s.x - s.vx * 0.045, s.y - s.vy * 0.045, this.color(s.owner), 8);
-          if (preview) { this.line(c, 315, 250, 435, 230, p.blue, 10); this.line(c, 680, 250, 575, 230, p.red, 10); }
-        }
-        break;
+    const a = this.art, p = a.p;
+    c.save(); c.fillStyle = ['rocket', 'sumo', 'gravity', 'bomb'].includes(this.game) ? p.space : this.game === 'harpoon' ? p.sea : p.sky; c.fillRect(0, 0, c.canvas.width, c.canvas.height);
+    const scale = Math.min(c.canvas.width / W, c.canvas.height / H); c.translate((c.canvas.width - W * scale) / 2, (c.canvas.height - H * scale) / 2); c.scale(scale, scale);
+    if (this.shake > 0) c.translate(random(-this.shake, this.shake) * 0.5, random(-this.shake, this.shake) * 0.5);
+    a.background(c, this.game, this.time);
+    const robot = (x: number, y: number, player: Player, size = 1, angle?: number) => a.character(c, x, y, player, this.equipment[player], this.time, size, angle, this.recoil[player]);
+    if (this.game === 'laser') {
+      for (const player of [0, 1] as const) { const x = hero ? player === 0 ? 230 : 770 : this.layout.x[player], y = hero ? 280 : this.characterY(player); a.rect(c, x - 75, y + 66, 150, 377 - y - 66, p.metalDark, 3); a.rect(c, x - 78, y + 62, 156, 12, this.color(player), 3); robot(x, y, player, hero ? 1.25 : 1, hero ? player === 0 ? -0.17 : Math.PI + 0.17 : this.aim(player)); }
+      if (hero) { a.circle(c, 500, 170, 53, p.paper); a.text(c, 'VS', 500, 190, 57, p.ink); a.line(c, 333, 241, 410, 225, p.blue, 7); a.line(c, 668, 241, 590, 225, p.red, 7); }
+      else { c.globalAlpha = 0.55; c.shadowColor = p.plasma; c.shadowBlur = 20; a.rect(c, 490, this.shieldY() - 47, 20, 94, p.plasma, 10); c.shadowBlur = 0; c.globalAlpha = 1; }
+    } else if (this.game === 'tank') {
+      c.beginPath(); c.moveTo(0, 460); for (let x = 0; x <= 1000; x += 10) c.lineTo(x, 360 - Math.sin(x / 150) * 15); c.lineTo(1000, 460); c.closePath(); c.fillStyle = p.ground; c.fill();
+      for (const player of [0, 1] as const) { const x = this.layout.x[player], y = this.characterY(player); a.rect(c, x - 67, y + 25, 134, 45, p.metalDark, 20, true); for (let i = 0; i < 5; i++) a.circle(c, x - 45 + i * 23, y + 48, 13, p.metal); a.rect(c, x - 60, y, 120, 35, this.color(player), 7, true); robot(x, y - 11, player, 0.48); const angle = this.aim(player); a.line(c, x, y + 3, x + Math.cos(angle) * 90, y + 3 + Math.sin(angle) * 90, p.metalDark, 18); a.line(c, x, y + 1, x + Math.cos(angle) * 90, y + 1 + Math.sin(angle) * 90, p.metal, 10); }
+      a.text(c, `${this.layout.wind < 0 ? '←' : '→'} ${Math.abs(Math.round(this.layout.wind))}`, 500, 56, 27, p.ink);
+    } else if (this.game === 'gravity') {
+      for (const player of [0, 1] as const) { const base = player * 215, travel = preview ? 0 : this.progress[player]; c.globalAlpha = 0.14; a.rect(c, 30, base + 30, 940, 172, this.color(player), 4); c.globalAlpha = 1; a.line(c, 30, base + 32, 970, base + 32, p.metal, 5); a.line(c, 30, base + 201, 970, base + 201, p.metal, 5);
+        for (const trap of this.layout.traps) { const x = 180 + trap.distance - travel; if (x < 30 || x > 970) continue; const y = base + (trap.floor ? 201 : 32); a.line(c, x, y, x, y + (trap.floor ? -39 : 39), p.fire, 8); a.circle(c, x, y, 10, p.metalDark); }
+        for (let i = 0; i < 14; i++) { const x = i * 80 - travel % 80; if (x < 165) { c.save(); c.translate(x, base + 205 + Math.max(0, 170 - x) * 0.4); c.rotate((170 - x) * 0.003); a.rect(c, 0, 0, 70, 9, p.metalDark, 2); c.restore(); } }
+        robot(180, base + (preview ? 155 : this.y[player]) - 13, player, 0.45); if (!preview) a.text(c, `${Math.min(100, Math.round(travel / 32))}%`, 900, base + 120, 27, p.white);
       }
-      case 'gravity':
-        this.rect(c, 0, 0, W, H, p.sky);
-        for (const player of [0, 1] as const) {
-          const base = player * 205;
-          this.rect(c, 35, base + 37, 930, 160, player === 0 ? p.blueLight : p.redLight, 8);
-          this.line(c, 35, base + 37, 965, base + 37, p.ink, 4); this.line(c, 35, base + 197, 965, base + 197, p.ink, 4);
-          const travel = preview ? 0 : this.progress[player];
-          for (let i = 0; i < 15; i++) {
-            const x = 180 + 370 + i * 230 - travel; if (x < 25 || x > 970) continue;
-            const bottom = i % 2 === 0;
-            c.beginPath(); c.moveTo(x - 28, base + (bottom ? 197 : 37)); c.lineTo(x, base + (bottom ? 157 : 77)); c.lineTo(x + 28, base + (bottom ? 197 : 37)); c.closePath(); c.fillStyle = p.ink; c.fill();
-          }
-          const y = preview ? base + 146 : base + 72 + (this.y[player] - 130) / 207 * 77;
-          this.robot(c, 180, y, player, 0.48);
-          if (!preview) { this.text(c, `${Math.min(100, Math.round(travel / 31))}%`, 900, base + 120, 26, this.color(player)); }
-          if (travel > 2550) { this.line(c, 180 + 3100 - travel, base + 37, 180 + 3100 - travel, base + 197, p.yellow, 9); }
-        } break;
-      case 'sumo': {
-        this.rect(c, 0, 0, W, H, p.redLight);
-        const radius = preview ? 190 : Math.max(45, 210 - this.time * 6);
-        this.circle(c, 500, 245, radius + 12, p.ink); this.circle(c, 500, 245, radius, p.paper);
-        c.setLineDash([10, 12]); c.beginPath(); c.arc(500, 245, Math.max(8, radius - 25), 0, Math.PI * 2); c.strokeStyle = p.line; c.lineWidth = 3; c.stroke(); c.setLineDash([]);
-        for (const player of [0, 1] as const) {
-          const body = this.wrestlers[player]; const x = preview ? 425 + player * 150 : body?.position.x ?? 425 + player * 150; const y = preview ? 245 : body?.position.y ?? 245;
-          this.circle(c, x, y + 9, 44, p.ink); this.circle(c, x, y, 43, this.color(player), true);
-          this.rect(c, x - 27, y - 12, 54, 22, p.ink, 7); this.circle(c, x - 12, y - 1, 5, p.white); this.circle(c, x + 12, y - 1, 5, p.white);
-          this.rect(c, x - 19, y + 23, 38, 12, p.white, 3);
-        } break;
+    } else if (this.game === 'rocket') {
+      for (const player of [0, 1] as const) { const x = preview ? player === 0 ? 250 : 750 : this.rocketX(player), y = preview ? 180 : this.y[player]; const pad = this.padX(player), width = Math.max(20, this.layout.pad - this.time * 0.8); a.line(c, pad, 361, pad, 408, p.metal, 7); a.rect(c, pad - width / 2, 357, width, 12, this.color(player), 4); c.setLineDash([6, 8]); a.line(c, pad - width / 2, 342, pad + width / 2, 342, p.plasma, 3); c.setLineDash([]);
+        if (this.held[player] || preview) { a.line(c, x, y + 38, x, y + 70 + Math.sin(this.time * 30) * 10, p.fire, 19); a.line(c, x, y + 38, x, y + 58, p.yellow, 10); }
+        a.rect(c, x - 22, y - 42, 44, 79, p.metal, 20, true); a.circle(c, x, y - 13, 13, this.color(player)); a.rect(c, x - 37, y + 15, 17, 29, this.color(player), 3, true); a.rect(c, x + 20, y + 15, 17, 29, this.color(player), 3, true);
+        for (let i = 0; i < 2; i++) { const ax = (player === 0 ? 250 : 750) + Math.sin(this.time * 0.5 + i * 3 + player) * 150, ay = 170 + i * 70; a.circle(c, ax, ay, 20, p.metalDark); a.circle(c, ax - 5, ay - 6, 8, p.metal); }
+        if (!preview) a.text(c, `${Math.round(this.velocity[player])} ↓`, player === 0 ? 100 : 900, 50, 23, this.velocity[player] > 75 ? p.red : p.plasma);
       }
-      case 'meteor':
-        this.rect(c, 0, 0, W, H, p.blueLight);
-        for (let i = 0; i < 16; i++) this.circle(c, (i * 139 + 30) % W, (i * 63) % 220, 3, p.white);
-        for (const player of [0, 1] as const) {
-          const center = player === 0 ? 250 : 750;
-          this.rect(c, center - 145, 362, 290, 33, p.ink, 8); this.rect(c, center - 145, 352, 290, 24, this.color(player), 6, true);
-          this.robot(c, center + (this.side[player] === 0 ? -70 : 70), 316 - Math.sin(this.jump[player] / 0.48 * Math.PI) * 65, player, 0.57);
-        }
-        for (const m of preview ? [{ x: 310, y: 150, speed: 1, lane: 0 }, { x: 700, y: 100, speed: 1, lane: 1 }] : this.meteors) {
-          this.line(c, m.x + 28, m.y - 70, m.x, m.y, p.yellow, 27); this.circle(c, m.x, m.y, 23, p.red, true); this.circle(c, m.x - 6, m.y - 5, 7, p.yellow);
-        } break;
-      case 'tug': {
-        this.rect(c, 355, 375, 290, 85, p.ink); this.rect(c, 390, 405, 220, 55, p.blueLight);
-        this.line(c, 150, 280, 850, 280, p.ink, 12); this.line(c, 150, 277, 850, 277, p.yellow, 7);
-        this.robot(c, 225 + this.rope * 0.55, 290, 0, 0.9); this.robot(c, 775 + this.rope * 0.55, 290, 1, 0.9);
-        this.line(c, 500 + this.rope, 248, 500 + this.rope, 303, p.ink, 4);
-        c.beginPath(); c.moveTo(500 + this.rope, 246); c.lineTo(540 + this.rope, 261); c.lineTo(500 + this.rope, 278); c.fillStyle = p.red; c.fill();
-        this.line(c, 330, 355, 330, 374, p.blue, 5); this.line(c, 670, 355, 670, 374, p.red, 5);
-        break;
-      }
-      case 'rocket':
-        this.rect(c, 0, 0, W, H, p.blueLight);
-        for (let i = 0; i < 25; i++) this.circle(c, (i * 137 + 40) % W, (i * 59 + 20) % 350, 2 + i % 3, p.white);
-        this.line(c, 70, 53, 930, 53, p.ink, 2); this.text(c, 'SPACE', 500, 42, 24, p.ink);
-        for (const player of [0, 1] as const) {
-          const x = player === 0 ? 280 : 720, y = 320 - (preview ? player * 0.2 : this.progress[player]) * 260;
-          this.line(c, x, y + 40, x, y + 80 + Math.sin(this.time * 30) * 15, p.yellow, 32);
-          this.rect(c, x - 27, y - 53, 54, 101, p.white, 24, true); this.circle(c, x, y - 16, 16, this.color(player), true);
-          c.beginPath(); c.moveTo(x - 27, y + 13); c.lineTo(x - 50, y + 55); c.lineTo(x - 24, y + 43); c.moveTo(x + 27, y + 13); c.lineTo(x + 50, y + 55); c.lineTo(x + 24, y + 43); c.fillStyle = this.color(player); c.fill();
-          this.rect(c, x - 90, 404, 180, 15, p.white, 5, true); this.rect(c, x - 87, 407, 174 * (preview ? 0.5 : this.heat[player]), 9, this.locked[player] ? p.red : this.color(player), 3);
-          this.rect(c, x + 49, 404, 41, 15, p.redLight, 2); this.line(c, x + 49, 404, x + 49, 419, p.red, 2);
-          if (this.locked[player]) this.text(c, 'HOT!', x, 392, 24, p.red);
-        } break;
+    } else if (this.game === 'boxing') {
+      const offset = Math.sin(this.time * 1.4) * 30; a.rect(c, 220 + offset, 351, 560, 26, p.metalDark, 4); a.rect(c, 225 + offset, 344, 550, 10, p.red, 2);
+      for (let i = 0; i < 3; i++) a.line(c, 235 + offset, 230 + i * 36, 765 + offset, 230 + i * 36, i % 2 ? p.white : p.red, 4);
+      for (const player of [0, 1] as const) { const x = (player === 0 ? 400 : 600) + offset + Math.sin(this.time * 2) * 8; robot(x, 276, player, 1.08, player === 0 ? -0.3 - this.recoil[1] * 0.12 : Math.PI + 0.3 + this.recoil[0] * 0.12); a.rect(c, player === 0 ? 80 : 650, 36, 270, 17, p.metalDark, 4); a.rect(c, player === 0 ? 83 : 653, 39, Math.max(0, this.health[player]) * 2.64, 11, this.color(player), 3); a.rect(c, x - 45, 405, 90, 7, p.paper, 3); a.rect(c, x - 45, 405, this.fatigue[player] * 90, 7, p.fire, 3); if (this.held[player]) { c.globalAlpha = 0.25; a.circle(c, x, 270, 65, this.color(player)); c.globalAlpha = 1; } }
+    } else if (this.game === 'bomb') {
+      for (const player of [0, 1] as const) { a.rect(c, this.layout.x[player] - 80, 350, 160, 16, p.metal, 4); robot(this.layout.x[player], 280, player); }
+      const b = this.bomb; c.shadowColor = p.plasma; c.shadowBlur = 28; a.circle(c, b.x, b.y, 27, p.plasma); c.shadowBlur = 0; a.circle(c, b.x, b.y, 20, p.metalDark); a.text(c, Math.max(0, b.fuse).toFixed(1), b.x, b.y + 7, 22, p.white); a.line(c, b.x + 15, b.y - 20, b.x + 28, b.y - 34, p.yellow, 4); a.circle(c, b.x + 28, b.y - 34, 5 + Math.sin(this.time * 20) * 2, p.fire);
+    } else if (this.game === 'harpoon') {
+      for (const player of [0, 1] as const) { const x = this.layout.x[player], y = 88 + Math.sin(this.time * 2 + player) * 5; a.rect(c, x - 70, y, 140, 26, p.metalDark, [3, 3, 22, 22]); a.rect(c, x - 68, y - 5, 136, 9, this.color(player), 3); robot(x, y - 27, player, 0.55, this.aim(player)); }
+      for (const target of this.targets) { if (target.mine) { a.circle(c, target.x, target.y, 17, p.metalDark); for (let i = 0; i < 6; i++) { const angle = i * Math.PI / 3; a.line(c, target.x + Math.cos(angle) * 13, target.y + Math.sin(angle) * 13, target.x + Math.cos(angle) * 25, target.y + Math.sin(angle) * 25, p.red, 4); } a.circle(c, target.x, target.y, 4, p.fire); } else { a.rect(c, target.x - 32, target.y - 13, 64, 26, p.yellow, 13, true); a.rect(c, target.x - 8, target.y - 21, 20, 10, p.yellow, 3); a.circle(c, target.x + 14, target.y, 8, p.sea); a.circle(c, target.x + 14, target.y, 4, p.ice); a.line(c, target.x - 42, target.y - 9, target.x - 42, target.y + 9, p.metal, 5); } }
+    } else if (this.game === 'sumo') {
+      const radius = preview ? 205 : this.radius; a.circle(c, 500, 252, radius + 9, p.sea); a.circle(c, 500, 245, radius, p.ice);
+      c.save(); c.beginPath(); c.arc(500, 245, radius, 0, Math.PI * 2); c.clip(); for (let x = 280; x < 740; x += 55) a.line(c, x, 30, x + Math.sin(this.time) * 12, 460, p.seaLight, 1); for (let y = 30; y < 460; y += 55) a.line(c, 280, y, 740, y, p.seaLight, 1); for (const hole of this.holes) a.circle(c, hole.x, hole.y, 32, p.space); c.restore();
+      for (const player of [0, 1] as const) { const body = this.wrestlers[player]; robot(preview ? 405 + player * 190 : body?.position.x ?? 400, preview ? 245 : body?.position.y ?? 245, player, 0.85); }
+      if (this.meteor.warning > 0) { c.globalAlpha = 0.35 + Math.sin(this.time * 18) * 0.2; a.circle(c, this.meteor.x, 240, 40, p.red); c.globalAlpha = 1; } if (this.meteor.y > -70) { a.line(c, this.meteor.x + 30, this.meteor.y - 80, this.meteor.x, this.meteor.y, p.fire, 22); a.circle(c, this.meteor.x, this.meteor.y, 23, p.metal); }
     }
-    for (const s of this.sparks) this.rect(c, s.x, s.y, 6, 6, s.color, 1);
+    for (const s of this.shots) { const color = this.color(s.owner); c.shadowColor = color; c.shadowBlur = 10; if (this.game === 'tank') a.circle(c, s.x, s.y, 8, p.yellow); else { if (this.game === 'harpoon') { c.globalAlpha = 0.3; a.line(c, this.layout.x[s.owner], 95, s.x, s.y, color, 2); c.globalAlpha = 1; } a.line(c, s.x, s.y, s.x - s.vx * 0.045, s.y - s.vy * 0.045, color, this.game === 'laser' ? 6 : 4); } c.shadowBlur = 0; }
+    for (const spark of this.sparks) { c.globalAlpha = Math.min(1, spark.life * 2); a.rect(c, spark.x, spark.y, 5, 5, spark.color, 1); } c.globalAlpha = 1;
     c.restore();
   }
   dispose() { if (this.physics) { Composite.clear(this.physics.world, false); Engine.clear(this.physics); } }
-}
-export function readPalette(): Palette {
-  const s = getComputedStyle(document.documentElement);
-  const token = (name: string) => s.getPropertyValue(`--${name}`).trim();
-  return { ink: token('foreground'), paper: token('background'), sky: token('arena-sky'), ground: token('arena-ground'), blue: token('player-blue'), blueLight: token('player-blue-light'), red: token('player-red'), redLight: token('player-red-light'), yellow: token('arcade-yellow'), muted: token('muted-foreground'), line: token('arena-line'), white: token('card') };
 }
