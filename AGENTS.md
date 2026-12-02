@@ -28,3 +28,9 @@ use the editor.
   own key and store it in Secrets.
 - **Secrets.** Lovable manages them. Do not put secret values in the repo.
 <!-- LOVABLE:END -->
+
+## Arcade architecture
+- Keep the game at the index route with Canvas rendering and browser-only effects; the fixed TanStack shell remains the application bootstrap.
+- Separate round rules, Canvas simulation, synthesized audio, and Yandex SDK handling so gameplay can be tested without browser or ad services.
+- Use Matter.js for sumo collision physics; original mini-game mechanics use time-based updates in the Canvas simulation.
+- Define all UI and Canvas palette values in the global stylesheet and read Canvas colors from CSS tokens to preserve one design system.
